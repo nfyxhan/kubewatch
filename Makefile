@@ -3,6 +3,9 @@ all: binary
 binary:
 	CGO_ENABLE=0 go build -o bin/kubewatch ./main.go
 
+linux:
+	GOARCH=amd64 GOOS=linux CGO_ENABLE=0 go build -o bin/kubewatch-linux-amd64 ./main.go
+
 install:
 	CGO_ENABLE=0 go install .
 

@@ -2,6 +2,7 @@ package manager
 
 import (
 	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
@@ -239,7 +240,8 @@ func (m *manager) filterObject(ctx context.Context, obj client.Object, config Co
 
 func (m *manager) DiffObject(objNew, objOld client.Object, config Config, w io.Writer) {
 	changeLogs, _ := diff.Diff(objOld, objNew, diff.SliceOrdering(config.SliceOrdering))
-	metr := metrics.GetMetricsFieldValues()
+	fieldValues := metrics.GetMetricsFieldValues()
+	fieldCounters := metrics.GetMetricsFieldCounters()
 	gvk := objNew.GetObjectKind().GroupVersionKind()
 	var rows []table.Row
 	for _, changeLog := range changeLogs {
@@ -329,10 +331,21 @@ func (m *manager) DiffObject(objNew, objOld client.Object, config Config, w io.W
 				v = nil
 			}
 			if v == nil {
-				metr.DeleteLabelValues(labels...)
+				fieldValues.DeleteLabelValues(labels...)
 			} else {
-				metr.WithLabelValues(labels...).Set(vvv)
+				fieldValues.WithLabelValues(labels...).Set(vvv)
 			}
+		}
+		fn2 := func(v interface{}) string {
+			if v == nil {
+				return "nil"
+			}
+			switch vv := v.(type) {
+			case string:
+				return vv
+			}
+			data, _ := json.Marshal(v)
+			return string(data)
 		}
 		from := changeLog.From
 		if from == nil {
@@ -343,6 +356,7 @@ func (m *manager) DiffObject(objNew, objOld client.Object, config Config, w io.W
 		if to == nil {
 			to = "<nil>"
 		}
+		fieldCounters.WithLabelValues(append(labels, fn2(from), fn2(to))...).Add(1)
 		rows = append(rows, table.Row{
 			"",
 			path,
