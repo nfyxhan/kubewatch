@@ -8,15 +8,20 @@ import (
 	"io"
 	"math/rand"
 	"os"
+	"os/exec"
+	"os/signal"
 	"reflect"
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
 
 	"github.com/go-logr/logr"
 	"github.com/jedib0t/go-pretty/table"
 	"github.com/r3labs/diff/v3"
+	"github.com/sergi/go-diff/diffmatchpatch"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -78,10 +83,11 @@ type Config struct {
 	ToComplete         string            `json:"toComplete,omitempty"`
 	MaxRows            int               `json:"maxRows"`
 	MetricsBindAddress string
+	TUI                bool `json:"tui"`
 }
 
 func (c Config) GetKubeConfig() (*rest.Config, error) {
-	flag.CommandLine.Set("kubeconfig", utils.Kubeconfig)
+	flag.CommandLine.Set("kubeconfig", utils.ExpandHome(utils.Kubeconfig))
 	flag.Parse()
 	cfg, err := config.GetConfig()
 	if err != nil {
@@ -97,7 +103,11 @@ type manager struct {
 	client.Client
 	objects map[string]SchemeObject
 	table   func() table.Writer
+	mu      sync.Mutex
 	rows    []table.Row
+	maxRows int
+	tui     bool
+	writer  io.Writer
 }
 
 func NewManager(ctx context.Context, config Config, cli SchemeClient) (ObjectClient, error) {
@@ -149,6 +159,7 @@ func NewManager(ctx context.Context, config Config, cli SchemeClient) (ObjectCli
 	if err != nil {
 		return nil, err
 	}
+	writer := os.Stdout
 	r := &manager{
 		mgr:          mgr,
 		schemeClient: sc,
@@ -157,9 +168,11 @@ func NewManager(ctx context.Context, config Config, cli SchemeClient) (ObjectCli
 		table: func() table.Writer {
 			return NewTable(config)
 		},
+		maxRows: config.MaxRows,
+		tui:     config.TUI,
+		writer:  writer,
 	}
 	builder := ctrl.NewControllerManagedBy(mgr).For(&corev1.Namespace{})
-	writer := os.Stdout
 	for _, obj := range objects {
 		builder = builder.Watches(&source.Kind{Type: obj.Object}, &handler.Funcs{
 			CreateFunc: func(e event.CreateEvent, w workqueue.RateLimitingInterface) {
@@ -356,6 +369,7 @@ func (m *manager) DiffObject(objNew, objOld client.Object, config Config, w io.W
 		if to == nil {
 			to = "<nil>"
 		}
+		from, to = getLongDiff(from, to)
 		fieldCounters.WithLabelValues(append(labels, fn2(from), fn2(to))...).Add(1)
 		rows = append(rows, table.Row{
 			"",
@@ -378,19 +392,142 @@ func (m *manager) DiffObject(objNew, objOld client.Object, config Config, w io.W
 		"",
 		"",
 	}
-	rows = append([]table.Row{row}, rows...)
-	maxRows := config.MaxRows
-	if len(rows) > maxRows {
-		maxRows = len(rows)
+	batch := append([]table.Row{row}, rows...)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	maxRows := m.maxRows
+	if len(batch) > maxRows {
+		maxRows = len(batch)
 	}
-	m.rows = append(m.rows, rows...)
+	m.rows = append(m.rows, batch...)
 	if len(m.rows) > maxRows {
 		m.rows = m.rows[len(m.rows)-maxRows:]
 	}
+	if m.tui {
+		m.renderTUILocked(w)
+		return
+	}
+	m.renderStreamLocked(w, now, key, rows)
+}
+
+func (m *manager) renderStreamLocked(w io.Writer, now, key string, fields []table.Row) {
+	fmt.Fprintf(w, "%s update %s\n", utils.ColorString(utils.Blue, now), utils.ColorString(utils.Blue, key))
+	for _, row := range fields {
+		fmt.Fprintf(w, "  %v  %v -> %v\n", row[1], row[2], row[3])
+	}
+	fmt.Fprintln(w)
+}
+
+func (m *manager) renderTUILocked(w io.Writer) {
 	t := m.table()
 	t.AppendRows(m.rows)
-	s := t.Render()
-	fmt.Fprintf(w, "\033c%s", s)
+	fmt.Fprintf(w, "\033c%s", t.Render())
+}
+
+func (m *manager) toggleTUI() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.tui = !m.tui
+	if m.tui {
+		m.renderTUILocked(m.writer)
+	}
+}
+
+func (m *manager) watchKeys(ctx context.Context) {
+	if !isTerminal(os.Stdin) {
+		return
+	}
+	state, err := sttyGet()
+	if err != nil {
+		return
+	}
+	if err := sttyRun("-echo", "-icanon", "min", "1", "time", "0"); err != nil {
+		return
+	}
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(sigCh)
+	defer sttyRun(state)
+	done := make(chan struct{})
+	defer close(done)
+	go func() {
+		select {
+		case <-ctx.Done():
+		case <-sigCh:
+			sttyRun(state)
+			os.Exit(130)
+		case <-done:
+		}
+	}()
+	buf := make([]byte, 1)
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		n, err := os.Stdin.Read(buf)
+		if err != nil || n == 0 {
+			return
+		}
+		switch buf[0] {
+		case 't', 'T':
+			m.toggleTUI()
+		}
+	}
+}
+
+func isTerminal(f *os.File) bool {
+	info, err := f.Stat()
+	if err != nil {
+		return false
+	}
+	return (info.Mode() & os.ModeCharDevice) != 0
+}
+
+func sttyGet() (string, error) {
+	cmd := exec.Command("stty", "-g")
+	cmd.Stdin = os.Stdin
+	out, err := cmd.Output()
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(string(out)), nil
+}
+
+func sttyRun(args ...string) error {
+	cmd := exec.Command("stty", args...)
+	cmd.Stdin = os.Stdin
+	return cmd.Run()
+}
+
+func getLongDiff(from, to interface{}) (interface{}, interface{}) {
+	f, o1 := from.(string)
+	t, o2 := to.(string)
+	if !o1 || !o2 || len(f) < 20 || len(t) < 20 {
+		return from, to
+	}
+	dmp := diffmatchpatch.New()
+	diffs := dmp.DiffMain(f, t, false)
+
+	f, t = "", ""
+	for _, d := range diffs {
+		switch d.Type {
+		case diffmatchpatch.DiffEqual:
+			// fmt.Printf("相同: %s", d.Text)
+			eq := d.Text
+			if len(eq) > 10 {
+				eq = eq[:5] + "..." + eq[len(eq)-5:]
+			}
+			f += eq
+			t += eq
+		case diffmatchpatch.DiffDelete:
+			f += d.Text
+			// fmt.Printf("删除: %s", d.Text)
+		case diffmatchpatch.DiffInsert:
+			t += d.Text
+			// fmt.Printf("新增: %s", d.Text)
+		}
+	}
+	return f, t
 }
 
 func NewTable(config Config) table.Writer {
@@ -415,12 +552,12 @@ func (m *manager) Reconcile(ctx context.Context, req reconcile.Request) (reconci
 }
 
 func (m *manager) Start(ctx context.Context) error {
+	go m.watchKeys(ctx)
 	go m.mgr.Start(ctx)
 	if ok := m.mgr.GetCache().WaitForCacheSync(ctx); ok {
 		return nil
 	}
 	return fmt.Errorf("cache not sync")
-
 }
 
 func (m *manager) listObjects(ctx context.Context, objList client.ObjectList, namespace string) error {

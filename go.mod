@@ -1,6 +1,6 @@
 module github.com/nfyxhan/kubewatch
 
-go 1.17
+go 1.24
 
 require (
 	github.com/go-logr/logr v1.2.0
@@ -8,6 +8,7 @@ require (
 	github.com/mitchellh/go-homedir v1.1.0
 	github.com/prometheus/client_golang v1.12.1
 	github.com/r3labs/diff/v3 v3.0.0
+	github.com/sergi/go-diff v1.1.0
 	github.com/spf13/cobra v1.4.0
 	github.com/spf13/viper v1.8.1
 	go.uber.org/zap v1.19.1

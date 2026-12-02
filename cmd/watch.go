@@ -87,6 +87,7 @@ to quickly create a Cobra application.`,
 	watchCmd.PersistentFlags().IntVarP(&mgrConfig.ColumnWidthMax, "column-width-max", "", size[1]/4, "column width max")
 	watchCmd.PersistentFlags().IntVarP(&mgrConfig.RowWidthMax, "row-width-max", "", size[1], "column width max")
 	watchCmd.PersistentFlags().IntVarP(&mgrConfig.MaxRows, "max-rows", "", size[0]-4, "max rows")
+	watchCmd.PersistentFlags().BoolVar(&mgrConfig.TUI, "tui", false, "start in full-screen table mode; press t to toggle")
 	watchCmd.RegisterFlagCompletionFunc("kind", makeCobraFunc(cobra.ShellCompDirectiveNoSpace, completion.KindComplitionFunc))
 	watchCmd.RegisterFlagCompletionFunc("exclude-kind", makeCobraFunc(cobra.ShellCompDirectiveNoSpace, completion.KindComplitionFunc))
 	watchCmd.RegisterFlagCompletionFunc("namespace", makeCobraFunc(cobra.ShellCompDirectiveNoFileComp, completion.NamespaceCompletionFunc))
