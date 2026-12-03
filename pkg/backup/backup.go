@@ -2,14 +2,19 @@ package backup
 
 import (
 	"context"
+	"errors"
 	"fmt"
-	"os"
+	"sort"
 	"strings"
+	"sync"
+	"time"
 
+	"github.com/go-logr/logr"
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
@@ -17,6 +22,7 @@ import (
 	"k8s.io/client-go/tools/clientcmd"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
@@ -36,7 +42,10 @@ type Options struct {
 	DestKubeconfig string
 	GroupVersion   string
 	Kinds          string
+	ExcludeKinds   string
 	Namespace      string
+	Selector       string
+	Names          string
 	GroupReplace   string
 	DestQPS        float32
 	DestBurst      int
@@ -50,6 +59,21 @@ type resourceSpec struct {
 	keepStatus bool
 }
 
+type counts struct {
+	create int64
+	update int64
+	skip   int64
+	delete int64
+	error  int64
+}
+
+type reporter struct {
+	mu   sync.Mutex
+	cur  map[string]counts
+	last map[string]counts
+	log  logr.Logger
+}
+
 type reconciler struct {
 	client   client.Client
 	dest     client.Client
@@ -58,6 +82,9 @@ type reconciler struct {
 	newGroup string
 	replace  bool
 	dryRun   bool
+	report   *reporter
+	selector labels.Selector
+	names    []string
 }
 
 func Run(ctx context.Context, opt Options) error {
@@ -71,6 +98,11 @@ func Run(ctx context.Context, opt Options) error {
 	if err != nil {
 		return err
 	}
+	selector, err := labels.Parse(opt.Selector)
+	if err != nil {
+		return fmt.Errorf("selector: %w", err)
+	}
+	names := splitList(opt.Names)
 	srcCfg, err := loadConfig(opt.Kubeconfig)
 	if err != nil {
 		return err
@@ -82,7 +114,7 @@ func Run(ctx context.Context, opt Options) error {
 	srcCfg.QPS, srcCfg.Burst = 50, 100
 	destCfg.QPS = opt.DestQPS
 	destCfg.Burst = opt.DestBurst
-	specs, err := selectResources(ctx, rest.CopyConfig(srcCfg), opt.GroupVersion, splitList(opt.Kinds), opt.Namespace, oldGroup, newGroup, replace)
+	specs, err := selectResources(ctx, rest.CopyConfig(srcCfg), opt.GroupVersion, splitList(opt.Kinds), splitList(opt.ExcludeKinds), opt.Namespace, oldGroup, newGroup, replace)
 	if err != nil {
 		return err
 	}
@@ -90,6 +122,7 @@ func Run(ctx context.Context, opt Options) error {
 		Scheme:             runtime.NewScheme(),
 		MetricsBindAddress: "0",
 		Namespace:          opt.Namespace,
+		NewClient:          cachingClient,
 	})
 	if err != nil {
 		return err
@@ -98,6 +131,7 @@ func Run(ctx context.Context, opt Options) error {
 		Scheme:             runtime.NewScheme(),
 		MetricsBindAddress: "0",
 		Namespace:          opt.Namespace,
+		NewClient:          cachingClient,
 	})
 	if err != nil {
 		return err
@@ -105,6 +139,8 @@ func Run(ctx context.Context, opt Options) error {
 	if opt.DryRun {
 		fmt.Println("dry-run")
 	}
+	rep := newReporter(ctrl.Log.WithName("backup"))
+	go rep.run(ctx)
 	for _, spec := range specs {
 		spec := spec
 		line := spec.gvr.Resource
@@ -127,17 +163,29 @@ func Run(ctx context.Context, opt Options) error {
 			newGroup: newGroup,
 			replace:  replace,
 			dryRun:   opt.DryRun,
+			report:   rep,
+			selector: selector,
+			names:    names,
 		}
 		if err := ctrl.NewControllerManagedBy(srcMgr).
 			Named(spec.gvr.Resource).
 			For(srcObj, builder.WithPredicates(predicate.Funcs{
+				CreateFunc: func(e event.CreateEvent) bool {
+					return matchSource(selector, names, e.Object)
+				},
 				UpdateFunc: func(e event.UpdateEvent) bool {
+					if !matchSource(selector, names, e.ObjectNew) {
+						return false
+					}
 					oldObj, ok1 := e.ObjectOld.(*unstructured.Unstructured)
 					newObj, ok2 := e.ObjectNew.(*unstructured.Unstructured)
 					if !ok1 || !ok2 {
 						return true
 					}
 					return !backupEqual(oldObj, newObj, spec.keepStatus, oldGroup, newGroup, replace)
+				},
+				DeleteFunc: func(e event.DeleteEvent) bool {
+					return true
 				},
 			})).
 			Complete(rec); err != nil {
@@ -146,7 +194,7 @@ func Run(ctx context.Context, opt Options) error {
 	}
 	go func() {
 		if err := destMgr.Start(ctx); err != nil {
-			fmt.Fprintf(os.Stderr, "dest manager: %v\n", err)
+			rep.log.Error(err, "dest manager")
 		}
 	}()
 	if !destMgr.GetCache().WaitForCacheSync(ctx) {
@@ -162,13 +210,117 @@ func (r *reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 	if apierrors.IsNotFound(err) {
 		err = r.remove(ctx, req.NamespacedName)
 	} else if err == nil {
+		if !matchSource(r.selector, r.names, src) {
+			return reconcile.Result{}, nil
+		}
 		err = r.upsert(ctx, src)
 	}
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "backup %s %s: %v\n", r.spec.gvr.Resource, requestKey(req.NamespacedName), err)
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return reconcile.Result{}, nil
+		}
+		r.report.fail(r.spec.gvr.Resource, requestKey(req.NamespacedName), err)
 		return reconcile.Result{}, err
 	}
 	return reconcile.Result{}, nil
+}
+
+func matchSource(selector labels.Selector, names []string, obj metav1.Object) bool {
+	if selector != nil && !selector.Empty() && !selector.Matches(labels.Set(obj.GetLabels())) {
+		return false
+	}
+	if len(names) == 0 {
+		return true
+	}
+	name := obj.GetName()
+	for _, part := range names {
+		if strings.Contains(name, part) {
+			return true
+		}
+	}
+	return false
+}
+
+func cachingClient(cache cache.Cache, config *rest.Config, options client.Options, uncached ...client.Object) (client.Client, error) {
+	c, err := client.New(config, options)
+	if err != nil {
+		return nil, err
+	}
+	return client.NewDelegatingClient(client.NewDelegatingClientInput{
+		CacheReader:       cache,
+		Client:            c,
+		UncachedObjects:   uncached,
+		CacheUnstructured: true,
+	})
+}
+
+func newReporter(log logr.Logger) *reporter {
+	return &reporter{
+		cur:  map[string]counts{},
+		last: map[string]counts{},
+		log:  log,
+	}
+}
+
+func (r *reporter) run(ctx context.Context) {
+	t := time.NewTicker(2 * time.Second)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			r.flush()
+			return
+		case <-t.C:
+			r.flush()
+		}
+	}
+}
+
+func (r *reporter) flush() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	names := make([]string, 0, len(r.cur))
+	for name := range r.cur {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	now := time.Now().Local().Format("2006-01-02 15:04:05.999")
+	for _, name := range names {
+		cur := r.cur[name]
+		if cur == r.last[name] {
+			continue
+		}
+		fmt.Printf("%s %s create=%d update=%d skip=%d delete=%d error=%d\n",
+			now, name, cur.create, cur.update, cur.skip, cur.delete, cur.error)
+		r.last[name] = cur
+	}
+}
+
+func (r *reporter) action(resource, action, object string) {
+	r.mu.Lock()
+	c := r.cur[resource]
+	switch action {
+	case "create":
+		c.create++
+	case "update":
+		c.update++
+	case "skip":
+		c.skip++
+	case "delete":
+		c.delete++
+	}
+	r.cur[resource] = c
+	r.mu.Unlock()
+	r.log.Info(action, "resource", resource, "object", object)
+}
+
+func (r *reporter) fail(resource, object string, err error) {
+	r.mu.Lock()
+	c := r.cur[resource]
+	c.error++
+	r.cur[resource] = c
+	r.mu.Unlock()
+	r.log.Error(err, "backup", "resource", resource, "object", object)
 }
 
 func (r *reconciler) destObject() *unstructured.Unstructured {
@@ -184,7 +336,7 @@ func (r *reconciler) upsert(ctx context.Context, src *unstructured.Unstructured)
 	err := r.dest.Get(ctx, key, existing)
 	if apierrors.IsNotFound(err) {
 		if r.dryRun {
-			fmt.Printf("dry-run create %s %s\n", r.spec.gvr.Resource, itemKey(obj))
+			r.report.action(r.spec.gvr.Resource, "create", itemKey(obj))
 			return nil
 		}
 		err = r.dest.Create(ctx, obj)
@@ -193,7 +345,7 @@ func (r *reconciler) upsert(ctx context.Context, src *unstructured.Unstructured)
 			err = r.dest.Get(ctx, key, existing)
 		} else {
 			if err == nil {
-				fmt.Printf("create %s %s\n", r.spec.gvr.Resource, itemKey(obj))
+				r.report.action(r.spec.gvr.Resource, "create", itemKey(obj))
 			}
 			return err
 		}
@@ -202,14 +354,14 @@ func (r *reconciler) upsert(ctx context.Context, src *unstructured.Unstructured)
 		return err
 	}
 	if !marked(existing) {
-		fmt.Printf("skip %s %s\n", r.spec.gvr.Resource, itemKey(obj))
+		r.report.action(r.spec.gvr.Resource, "skip", itemKey(obj))
 		return nil
 	}
 	if samePayload(obj, existing, r.spec.keepStatus) {
 		return nil
 	}
 	if r.dryRun {
-		fmt.Printf("dry-run update %s %s\n", r.spec.gvr.Resource, itemKey(obj))
+		r.report.action(r.spec.gvr.Resource, "update", itemKey(obj))
 		return nil
 	}
 	obj.SetResourceVersion(existing.GetResourceVersion())
@@ -221,7 +373,7 @@ func (r *reconciler) upsert(ctx context.Context, src *unstructured.Unstructured)
 			return err
 		}
 		if !marked(existing) {
-			fmt.Printf("skip %s %s\n", r.spec.gvr.Resource, itemKey(obj))
+			r.report.action(r.spec.gvr.Resource, "skip", itemKey(obj))
 			return nil
 		}
 		if samePayload(obj, existing, r.spec.keepStatus) {
@@ -231,7 +383,7 @@ func (r *reconciler) upsert(ctx context.Context, src *unstructured.Unstructured)
 		err = r.dest.Update(ctx, obj)
 	}
 	if err == nil {
-		fmt.Printf("update %s %s\n", r.spec.gvr.Resource, itemKey(obj))
+		r.report.action(r.spec.gvr.Resource, "update", itemKey(obj))
 	}
 	return err
 }
@@ -246,11 +398,11 @@ func (r *reconciler) remove(ctx context.Context, key types.NamespacedName) error
 		return err
 	}
 	if !marked(existing) {
-		fmt.Printf("skip %s %s\n", r.spec.gvr.Resource, requestKey(key))
+		r.report.action(r.spec.gvr.Resource, "skip", requestKey(key))
 		return nil
 	}
 	if r.dryRun {
-		fmt.Printf("dry-run delete %s %s\n", r.spec.gvr.Resource, requestKey(key))
+		r.report.action(r.spec.gvr.Resource, "delete", requestKey(key))
 		return nil
 	}
 	err = r.dest.Delete(ctx, existing)
@@ -258,7 +410,7 @@ func (r *reconciler) remove(ctx context.Context, key types.NamespacedName) error
 		return nil
 	}
 	if err == nil {
-		fmt.Printf("delete %s %s\n", r.spec.gvr.Resource, requestKey(key))
+		r.report.action(r.spec.gvr.Resource, "delete", requestKey(key))
 	}
 	return err
 }
@@ -338,7 +490,7 @@ func view(obj *unstructured.Unstructured, keepStatus bool) *unstructured.Unstruc
 	return out
 }
 
-func selectResources(ctx context.Context, cfg *rest.Config, groupVersion string, kinds []string, namespace, oldGroup, newGroup string, replace bool) ([]resourceSpec, error) {
+func selectResources(ctx context.Context, cfg *rest.Config, groupVersion string, kinds, exclude []string, namespace, oldGroup, newGroup string, replace bool) ([]resourceSpec, error) {
 	list, err := manager.NewSchemeClient(cfg).ListApiResources(ctx, groupVersion)
 	if err != nil {
 		return nil, err
@@ -386,6 +538,9 @@ func selectResources(ctx context.Context, cfg *rest.Config, groupVersion string,
 			}
 			continue
 		}
+		if excluded(item, exclude) {
+			continue
+		}
 		seen[item.Name] = true
 		group, version := gv.Group, gv.Version
 		if item.Group != "" {
@@ -421,6 +576,15 @@ func selectResources(ctx context.Context, cfg *rest.Config, groupVersion string,
 		return nil, fmt.Errorf("no resources to backup")
 	}
 	return out, nil
+}
+
+func excluded(item metav1.APIResource, exclude []string) bool {
+	for _, token := range exclude {
+		if resourceMatches(item, token) {
+			return true
+		}
+	}
+	return false
 }
 
 func resourceMatches(item metav1.APIResource, token string) bool {
