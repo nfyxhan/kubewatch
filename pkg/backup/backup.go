@@ -12,6 +12,7 @@ import (
 	"github.com/go-logr/logr"
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/labels"
@@ -36,6 +37,8 @@ const (
 	backupAnnotation = "kubewatch.nfyxhan.github.io/backup"
 	backupValue      = "true"
 )
+
+var errOwnerWaiting = errors.New("owner waiting")
 
 type Options struct {
 	Kubeconfig     string
@@ -215,6 +218,9 @@ func (r *reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 		}
 		err = r.upsert(ctx, src)
 	}
+	if errors.Is(err, errOwnerWaiting) {
+		return reconcile.Result{Requeue: true}, nil
+	}
 	if err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return reconcile.Result{}, nil
@@ -334,7 +340,23 @@ func (r *reconciler) upsert(ctx context.Context, src *unstructured.Unstructured)
 	key := client.ObjectKey{Namespace: obj.GetNamespace(), Name: obj.GetName()}
 	existing := r.destObject()
 	err := r.dest.Get(ctx, key, existing)
-	if apierrors.IsNotFound(err) {
+	if err != nil && !apierrors.IsNotFound(err) {
+		return err
+	}
+	notFound := apierrors.IsNotFound(err)
+	if !notFound && !marked(existing) {
+		r.report.action(r.spec.gvr.Resource, "skip", itemKey(obj))
+		return nil
+	}
+	missing, err := r.remapOwners(ctx, obj)
+	if err != nil {
+		return err
+	}
+	if missing != "" {
+		r.report.log.Info("wait", "resource", r.spec.gvr.Resource, "object", itemKey(obj), "owner", missing)
+		return errOwnerWaiting
+	}
+	if notFound {
 		if r.dryRun {
 			r.report.action(r.spec.gvr.Resource, "create", itemKey(obj))
 			return nil
@@ -343,15 +365,19 @@ func (r *reconciler) upsert(ctx context.Context, src *unstructured.Unstructured)
 		if apierrors.IsAlreadyExists(err) {
 			existing = r.destObject()
 			err = r.dest.Get(ctx, key, existing)
+			if err != nil {
+				return err
+			}
+			if !marked(existing) {
+				r.report.action(r.spec.gvr.Resource, "skip", itemKey(obj))
+				return nil
+			}
 		} else {
 			if err == nil {
 				r.report.action(r.spec.gvr.Resource, "create", itemKey(obj))
 			}
 			return err
 		}
-	}
-	if err != nil {
-		return err
 	}
 	if !marked(existing) {
 		r.report.action(r.spec.gvr.Resource, "skip", itemKey(obj))
@@ -386,6 +412,42 @@ func (r *reconciler) upsert(ctx context.Context, src *unstructured.Unstructured)
 		r.report.action(r.spec.gvr.Resource, "update", itemKey(obj))
 	}
 	return err
+}
+
+func (r *reconciler) remapOwners(ctx context.Context, obj *unstructured.Unstructured) (string, error) {
+	refs := obj.GetOwnerReferences()
+	if len(refs) == 0 {
+		return "", nil
+	}
+	out := make([]metav1.OwnerReference, len(refs))
+	var missing []string
+	for i, ref := range refs {
+		gv, err := schema.ParseGroupVersion(ref.APIVersion)
+		if err != nil {
+			return "", fmt.Errorf("owner %s: %w", ref.Name, err)
+		}
+		if r.replace && gv.Group == r.oldGroup {
+			gv.Group = r.newGroup
+		}
+		owner := &unstructured.Unstructured{}
+		owner.SetGroupVersionKind(gv.WithKind(ref.Kind))
+		err = r.dest.Get(ctx, client.ObjectKey{Namespace: obj.GetNamespace(), Name: ref.Name}, owner)
+		if apierrors.IsNotFound(err) || meta.IsNoMatchError(err) {
+			missing = append(missing, gv.String()+" "+ref.Kind+"/"+ref.Name)
+			continue
+		}
+		if err != nil {
+			return "", err
+		}
+		ref.APIVersion = gv.String()
+		ref.UID = owner.GetUID()
+		out[i] = ref
+	}
+	if len(missing) > 0 {
+		return strings.Join(missing, ","), nil
+	}
+	obj.SetOwnerReferences(out)
+	return "", nil
 }
 
 func (r *reconciler) remove(ctx context.Context, key types.NamespacedName) error {
@@ -484,6 +546,7 @@ func view(obj *unstructured.Unstructured, keepStatus bool) *unstructured.Unstruc
 	out.SetManagedFields(nil)
 	out.SetGeneration(0)
 	out.SetCreationTimestamp(metav1.Time{})
+	out.SetSelfLink("")
 	if !keepStatus {
 		unstructured.RemoveNestedField(out.Object, "status")
 	}
