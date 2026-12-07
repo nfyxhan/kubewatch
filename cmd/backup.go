@@ -33,6 +33,7 @@ func init() {
 	backupCmd.Flags().StringVarP(&opt.Namespace, "namespace", "n", "", "exact namespace; empty means all namespaces")
 	backupCmd.Flags().StringVarP(&opt.Selector, "selector", "l", "", "source label selector")
 	backupCmd.Flags().StringVar(&opt.Names, "name", "", "source name substrings, comma separated")
+	backupCmd.Flags().StringVar(&opt.ExcludeNames, "exclude-name", "", "exact source names to exclude, comma separated")
 	backupCmd.Flags().StringVar(&opt.GroupReplace, "group-replace", "", "replace apiVersion group, old=new")
 	backupCmd.Flags().Float32Var(&opt.DestQPS, "dest-qps", 50, "dest client qps")
 	backupCmd.Flags().IntVar(&opt.DestBurst, "dest-burst", 100, "dest client burst")

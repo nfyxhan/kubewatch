@@ -49,6 +49,7 @@ type Options struct {
 	Namespace      string
 	Selector       string
 	Names          string
+	ExcludeNames   string
 	GroupReplace   string
 	DestQPS        float32
 	DestBurst      int
@@ -78,16 +79,17 @@ type reporter struct {
 }
 
 type reconciler struct {
-	client   client.Client
-	dest     client.Client
-	spec     resourceSpec
-	oldGroup string
-	newGroup string
-	replace  bool
-	dryRun   bool
-	report   *reporter
-	selector labels.Selector
-	names    []string
+	client       client.Client
+	dest         client.Client
+	spec         resourceSpec
+	oldGroup     string
+	newGroup     string
+	replace      bool
+	dryRun       bool
+	report       *reporter
+	selector     labels.Selector
+	names        []string
+	excludeNames []string
 }
 
 func Run(ctx context.Context, opt Options) error {
@@ -106,6 +108,7 @@ func Run(ctx context.Context, opt Options) error {
 		return fmt.Errorf("selector: %w", err)
 	}
 	names := splitList(opt.Names)
+	excludeNames := splitList(opt.ExcludeNames)
 	srcCfg, err := loadConfig(opt.Kubeconfig)
 	if err != nil {
 		return err
@@ -159,25 +162,26 @@ func Run(ctx context.Context, opt Options) error {
 			return err
 		}
 		rec := &reconciler{
-			client:   srcMgr.GetClient(),
-			dest:     destMgr.GetClient(),
-			spec:     spec,
-			oldGroup: oldGroup,
-			newGroup: newGroup,
-			replace:  replace,
-			dryRun:   opt.DryRun,
-			report:   rep,
-			selector: selector,
-			names:    names,
+			client:       srcMgr.GetClient(),
+			dest:         destMgr.GetClient(),
+			spec:         spec,
+			oldGroup:     oldGroup,
+			newGroup:     newGroup,
+			replace:      replace,
+			dryRun:       opt.DryRun,
+			report:       rep,
+			selector:     selector,
+			names:        names,
+			excludeNames: excludeNames,
 		}
 		if err := ctrl.NewControllerManagedBy(srcMgr).
 			Named(spec.gvr.Resource).
 			For(srcObj, builder.WithPredicates(predicate.Funcs{
 				CreateFunc: func(e event.CreateEvent) bool {
-					return matchSource(selector, names, e.Object)
+					return matchSource(selector, names, excludeNames, e.Object)
 				},
 				UpdateFunc: func(e event.UpdateEvent) bool {
-					if !matchSource(selector, names, e.ObjectNew) {
+					if !matchSource(selector, names, excludeNames, e.ObjectNew) {
 						return false
 					}
 					oldObj, ok1 := e.ObjectOld.(*unstructured.Unstructured)
@@ -188,7 +192,7 @@ func Run(ctx context.Context, opt Options) error {
 					return !backupEqual(oldObj, newObj, spec.keepStatus, oldGroup, newGroup, replace)
 				},
 				DeleteFunc: func(e event.DeleteEvent) bool {
-					return true
+					return !nameExcluded(excludeNames, e.Object.GetName())
 				},
 			})).
 			Complete(rec); err != nil {
@@ -211,9 +215,12 @@ func (r *reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 	src.SetGroupVersionKind(schema.GroupVersionKind{Group: r.spec.gvr.Group, Version: r.spec.gvr.Version, Kind: r.spec.kind})
 	err := r.client.Get(ctx, req.NamespacedName, src)
 	if apierrors.IsNotFound(err) {
+		if nameExcluded(r.excludeNames, req.Name) {
+			return reconcile.Result{}, nil
+		}
 		err = r.remove(ctx, req.NamespacedName)
 	} else if err == nil {
-		if !matchSource(r.selector, r.names, src) {
+		if !matchSource(r.selector, r.names, r.excludeNames, src) {
 			return reconcile.Result{}, nil
 		}
 		err = r.upsert(ctx, src)
@@ -231,7 +238,10 @@ func (r *reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 	return reconcile.Result{}, nil
 }
 
-func matchSource(selector labels.Selector, names []string, obj metav1.Object) bool {
+func matchSource(selector labels.Selector, names, excludeNames []string, obj metav1.Object) bool {
+	if nameExcluded(excludeNames, obj.GetName()) {
+		return false
+	}
 	if selector != nil && !selector.Empty() && !selector.Matches(labels.Set(obj.GetLabels())) {
 		return false
 	}
@@ -241,6 +251,15 @@ func matchSource(selector labels.Selector, names []string, obj metav1.Object) bo
 	name := obj.GetName()
 	for _, part := range names {
 		if strings.Contains(name, part) {
+			return true
+		}
+	}
+	return false
+}
+
+func nameExcluded(excludeNames []string, name string) bool {
+	for _, part := range excludeNames {
+		if name == part {
 			return true
 		}
 	}
