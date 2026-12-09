@@ -22,9 +22,7 @@ import (
 	"github.com/jedib0t/go-pretty/table"
 	"github.com/r3labs/diff/v3"
 	"github.com/sergi/go-diff/diffmatchpatch"
-	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
-	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/util/workqueue"
 	"k8s.io/utils/strings/slices"
@@ -35,7 +33,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
-	"sigs.k8s.io/controller-runtime/pkg/source"
 
 	"github.com/nfyxhan/kubewatch/pkg/metrics"
 	"github.com/nfyxhan/kubewatch/pkg/utils"
@@ -119,8 +116,6 @@ func NewManager(ctx context.Context, config Config, cli SchemeClient) (ObjectCli
 		cli = NewSchemeClient(cfg)
 	}
 	cfg := cli.GetRestConfig()
-	scheme := runtime.NewScheme()
-	_ = corev1.AddToScheme(scheme)
 	sc := NewSchemeClient(cfg)
 	objectMap, err := sc.GetObjectMap(ctx, config.GroupVersion)
 	if err != nil {
@@ -145,25 +140,15 @@ func NewManager(ctx context.Context, config Config, cli SchemeClient) (ObjectCli
 		}
 	}
 	kinds := make([]string, 0)
-	for k := range objects {
+	objectList := make([]SchemeObject, 0, len(objects))
+	for k, o := range objects {
 		kinds = append(kinds, k)
+		objectList = append(objectList, o)
 	}
 	fmt.Println("watching ", kinds)
-	if err := cli.AddToScheme(ctx, scheme); err != nil {
-		return nil, err
-	}
-	mgr, err := ctrl.NewManager(cfg, ctrl.Options{
-		Scheme:             scheme,
-		MetricsBindAddress: config.MetricsBindAddress,
-	})
-	if err != nil {
-		return nil, err
-	}
 	writer := os.Stdout
 	r := &manager{
-		mgr:          mgr,
 		schemeClient: sc,
-		Client:       mgr.GetClient(),
 		objects:      objects,
 		table: func() table.Writer {
 			return NewTable(config)
@@ -172,9 +157,13 @@ func NewManager(ctx context.Context, config Config, cli SchemeClient) (ObjectCli
 		tui:     config.TUI,
 		writer:  writer,
 	}
-	builder := ctrl.NewControllerManagedBy(mgr).For(&corev1.Namespace{})
-	for _, obj := range objects {
-		builder = builder.Watches(&source.Kind{Type: obj.Object}, &handler.Funcs{
+	cache, err := NewInformerCache(ctx, InformerOptions{
+		RestConfig:         cfg,
+		SchemeClient:       cli,
+		Objects:            objectList,
+		MetricsBindAddress: config.MetricsBindAddress,
+		Reconciler:         r,
+		EventHandler: &handler.Funcs{
 			CreateFunc: func(e event.CreateEvent, w workqueue.RateLimitingInterface) {
 				obj := e.Object
 				if !r.filterObject(ctx, obj, config, "create") {
@@ -212,11 +201,13 @@ func NewManager(ctx context.Context, config Config, cli SchemeClient) (ObjectCli
 					m.Reset()
 				}
 			},
-		})
-	}
-	if err := builder.Complete(r); err != nil {
+		},
+	})
+	if err != nil {
 		return nil, err
 	}
+	r.mgr = cache.Mgr
+	r.Client = cache.Client
 	return r, nil
 }
 
